@@ -1,0 +1,16 @@
+[Unit]
+Description=Live face-tracked UVC hardware ROI auto-exposure metering (Intel NPU)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/face-meter/venv/bin/python %h/.local/bin/face-meter
+Environment=PYTHONUNBUFFERED=1
+Environment=LD_LIBRARY_PATH=%h/.local/share/face-meter/lib
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

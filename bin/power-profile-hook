@@ -1,0 +1,92 @@
+#!/usr/bin/bash
+# /usr/local/bin/power-profile-hook
+# Applies per-profile CPU package power limits (RAPL) and the thermal (TCC)
+# offset whenever the power profile changes (GNOME menu / tlpctl / charger)
+# or the system resumes, plus iGPU max/boost clock caps (TLP can't do these
+# on this GPU). TLP owns everything else (EPP, turbo, Wi-Fi, ASPM...).
+#
+# Firmware defaults observed on this machine (for reference / rollback):
+#   performance: MSR PL1/PL2 40/60 W, MMIO 50/50 W, TCC offset 10 (throttle at 90 C)
+#   balanced   : MSR PL1/PL2 40/60 W, MMIO 40/50 W, TCC offset 10
+
+set -u
+
+MSR=/sys/class/powercap/intel-rapl:0
+MMIO=/sys/class/powercap/intel-rapl-mmio:0
+TCC=$(grep -lx "TCC Offset" /sys/class/thermal/cooling_device*/type 2>/dev/null | head -1)
+TCC=${TCC%/type}
+
+# Values in microwatts.   PL1 = sustained, PL2 = short boost (~2.4 ms .. s)
+declare -A PL1=(    [performance]=50000000 [balanced]=40000000 [power-saver]=12000000 )
+declare -A PL2=(    [performance]=60000000 [balanced]=50000000 [power-saver]=22000000 )
+declare -A TCCOFF=( [performance]=5        [balanced]=10       [power-saver]=10 )
+# iGPU max/boost clock in MHz (hardware range 100..2200; min is left at 100)
+declare -A GPUMAX=( [performance]=2200     [balanced]=2200     [power-saver]=1000 )
+GPU=$(ls -d /sys/class/drm/card*/gt_boost_freq_mhz 2>/dev/null | head -1); GPU=${GPU%/gt_boost_freq_mhz}
+
+wr() { # write $2 to $1 only if it differs
+    local f=$1 v=$2
+    [ -e "$f" ] || return 0
+    [ "$(cat "$f" 2>/dev/null)" = "$v" ] && return 0
+    echo "$v" > "$f" 2>/dev/null || echo "warn: could not write $v to $f"
+}
+
+current_profile() {
+    local p
+    p=$(gdbus call --system --dest org.freedesktop.UPower.PowerProfiles \
+          --object-path /org/freedesktop/UPower/PowerProfiles \
+          --method org.freedesktop.DBus.Properties.Get \
+          org.freedesktop.UPower.PowerProfiles ActiveProfile 2>/dev/null \
+        | grep -oE "performance|balanced|power-saver")
+    if [ -z "$p" ]; then
+        case "$(cat /sys/firmware/acpi/platform_profile 2>/dev/null)" in
+            performance) p=performance ;;
+            quiet)       p=power-saver ;;
+            *)           p=balanced ;;
+        esac
+    fi
+    echo "$p"
+}
+
+LAST=""
+apply() {
+    local p; p=$(current_profile)
+    for d in "$MSR" "$MMIO"; do
+        [ -d "$d" ] || continue
+        wr "$d/constraint_0_power_limit_uw" "${PL1[$p]}"
+        wr "$d/constraint_1_power_limit_uw" "${PL2[$p]}"
+    done
+    [ -n "$TCC" ] && wr "$TCC/cur_state" "${TCCOFF[$p]}"
+    if [ -n "$GPU" ]; then   # boost must be <= max, so order writes accordingly
+        if [ "${GPUMAX[$p]}" -lt "$(cat $GPU/gt_max_freq_mhz)" ]; then
+            wr "$GPU/gt_boost_freq_mhz" "${GPUMAX[$p]}"; wr "$GPU/gt_max_freq_mhz" "${GPUMAX[$p]}"
+        else
+            wr "$GPU/gt_max_freq_mhz" "${GPUMAX[$p]}"; wr "$GPU/gt_boost_freq_mhz" "${GPUMAX[$p]}"
+        fi
+    fi
+    if [ "$p" != "$LAST" ]; then
+        echo "applied '$p': PL1=$((PL1[$p]/1000000))W PL2=$((PL2[$p]/1000000))W TCC offset=${TCCOFF[$p]} GPU max=${GPUMAX[$p]}MHz"
+        LAST=$p
+    fi
+}
+
+sleep 3   # let TLP / EC settle at boot
+apply
+
+# One merged event stream: profile changes + suspend/resume.
+# read -t 60 doubles as a periodic re-assert in case the EC rewrites limits.
+{
+    gdbus monitor --system --dest org.freedesktop.UPower.PowerProfiles &
+    gdbus monitor --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 &
+    wait
+} 2>/dev/null | while true; do
+    if read -r -t 60 line; then
+        case "$line" in
+            *ActiveProfile*)          sleep 2; apply ;;
+            *PrepareForSleep*false*)  sleep 3; apply ;;
+        esac
+    else
+        [ $? -gt 128 ] || exit 1   # EOF -> monitors died, let systemd restart us
+        apply
+    fi
+done

@@ -1,0 +1,82 @@
+/* Distinct thermal-themed Quick Settings & dot-indicator styling for ASUS Thermal Switcher */
+
+/* Performance: green pill */
+.asus-profile-toggle.asus-mode-performance .quick-toggle {
+    background-color: #26a269;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-performance .quick-toggle:hover {
+    background-color: #2ec27e;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-performance .quick-toggle:active {
+    background-color: #33d17a;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-performance .quick-toggle-menu-button {
+    background-color: #1f8a58;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-performance .quick-toggle-menu-button:hover {
+    background-color: #26a269;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-performance .quick-toggle-separator {
+    background-color: rgba(255, 255, 255, 0.25);
+}
+
+/* Balanced: crisp subtle white tint */
+.asus-profile-toggle.asus-mode-balanced .quick-toggle {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+.asus-profile-toggle.asus-mode-balanced .quick-toggle:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+.asus-profile-toggle.asus-mode-balanced .quick-toggle-menu-button {
+    background-color: rgba(255, 255, 255, 0.20);
+}
+.asus-profile-toggle.asus-mode-balanced .quick-toggle-menu-button:hover {
+    background-color: rgba(255, 255, 255, 0.28);
+}
+.asus-profile-toggle.asus-mode-balanced .quick-toggle-separator {
+    background-color: rgba(255, 255, 255, 0.25);
+}
+
+/* Quiet: blue pill */
+.asus-profile-toggle.asus-mode-quiet .quick-toggle {
+    background-color: #1c71d8;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-quiet .quick-toggle:hover {
+    background-color: #3584e4;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-quiet .quick-toggle:active {
+    background-color: #4da3ff;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-quiet .quick-toggle-menu-button {
+    background-color: #1a5fb4;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-quiet .quick-toggle-menu-button:hover {
+    background-color: #1c71d8;
+    color: #ffffff;
+}
+.asus-profile-toggle.asus-mode-quiet .quick-toggle-separator {
+    background-color: rgba(255, 255, 255, 0.25);
+}
+
+/* Top-bar filled circle indicator colors */
+#panel .panel-button .system-status-icon.asus-indicator-quiet,
+.asus-indicator-quiet {
+    color: #4da3ff;
+}
+#panel .panel-button .system-status-icon.asus-indicator-balanced,
+.asus-indicator-balanced {
+    color: #ffffff;
+}
+#panel .panel-button .system-status-icon.asus-indicator-performance,
+.asus-indicator-performance {
+    color: #33d17a;
+}

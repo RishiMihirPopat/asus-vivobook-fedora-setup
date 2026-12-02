@@ -1,0 +1,13 @@
+{
+  "uuid": "asus-profile@local",
+  "name": "ASUS Profile Switcher",
+  "description": "Switch ASUS platform power profiles (Quiet, Balanced, Performance) via asusd from GNOME Quick Settings.",
+  "shell-version": [
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "version": 1
+}

@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""
+face-meter: Live face-tracked hardware auto-exposure metering for UVC 1.5 webcams.
+
+Watches PipeWire for active camera sessions on /dev/video0. Only while another app
+is actively streaming the webcam via PipeWire, taps the stream at ~3 FPS via
+GStreamer (pipewiresrc), runs YuNet face detection on the Intel AI Boost NPU via
+OpenVINO (with CPU fallback), and updates the camera's hardware UVC Region-of-Interest
+Auto-Exposure rectangle via V4L2.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import fcntl
+import json
+import logging
+import os
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Optional
+
+# Ensure Intel NPU driver compiler library is on LD_LIBRARY_PATH before dlopen
+NPU_LIB_DIR = os.path.expanduser("~/.local/share/face-meter/lib")
+if os.path.isdir(NPU_LIB_DIR):
+    _ld = os.environ.get("LD_LIBRARY_PATH", "")
+    _parts = [p for p in _ld.split(":") if p]
+    if NPU_LIB_DIR not in _parts:
+        os.environ["LD_LIBRARY_PATH"] = ":".join([NPU_LIB_DIR] + _parts)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+import cv2
+import numpy as np
+import openvino as ov
+
+# V4L2 ioctl & control constants (x86_64 Linux)
+VIDIOC_G_CTRL = 0xC008561B
+VIDIOC_S_CTRL = 0xC008561C
+VIDIOC_G_EXT_CTRLS = 0xC0205647
+VIDIOC_S_EXT_CTRLS = 0xC0205648
+
+V4L2_CTRL_CLASS_USER = 0x00980000
+V4L2_CID_BACKLIGHT_COMPENSATION = 0x0098091C
+V4L2_CID_UVC_REGION_OF_INTEREST_RECT = 0x00981AE1
+V4L2_CID_UVC_REGION_OF_INTEREST_AUTO = 0x00981AE2
+V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE = 1 << 0
+
+V4L2_CID_EXPOSURE_AUTO = 0x009A0901
+V4L2_EXPOSURE_APERTURE_PRIORITY = 3
+V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009A0903
+
+DEFAULT_VIDEO_DEV = "/dev/video0"
+MODEL_PATH = os.path.expanduser("~/.local/share/face-meter/face_detection_yunet_2023mar.onnx")
+OV_CACHE_DIR = os.path.expanduser("~/.cache/face-meter/ov_cache")
+
+# Detection frame size (16:9), padded to multiple-of-32 (320x192) for YuNet on NPU
+DET_W = 320
+DET_H = 180
+MODEL_W = 320
+MODEL_H = 192
+DET_FPS = 3
+FRAME_BYTES = DET_W * DET_H * 3
+
+SENSOR_W = 1920
+SENSOR_H = 1080
+MIN_ROI_SIZE = 128
+
+# Default upper-center fallback zone when no face is in frame or using direct V4L2
+DEFAULT_ROI = (480, 120, 960, 760)
+
+# Smoothing & responsiveness tuning
+SCORE_THRESHOLD = 0.52
+NMS_THRESHOLD = 0.30
+EMA_ALPHA = 0.35
+DEADBAND_PX = 24
+NO_FACE_FALLBACK_SECS = 3.0
+STOP_GRACE_SECS = 0.6
+
+CLIENT_NAME = "face-meter"
+TAP_NODE_NAME = "face-meter-tap"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("face-meter")
+
+
+class v4l2_control(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("value", ctypes.c_int32),
+    ]
+
+
+class v4l2_rect(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_int32),
+        ("top", ctypes.c_int32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+    ]
+
+
+class v4l2_ext_control_val(ctypes.Union):
+    _fields_ = [
+        ("value", ctypes.c_int32),
+        ("value64", ctypes.c_int64),
+        ("ptr", ctypes.c_void_p),
+    ]
+
+
+class v4l2_ext_control(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("reserved2", ctypes.c_uint32),
+        ("u", v4l2_ext_control_val),
+    ]
+
+
+class v4l2_ext_controls(ctypes.Structure):
+    _fields_ = [
+        ("which", ctypes.c_uint32),
+        ("count", ctypes.c_uint32),
+        ("error_idx", ctypes.c_uint32),
+        ("request_fd", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32),
+        ("controls", ctypes.POINTER(v4l2_ext_control)),
+    ]
+
+
+class OpenVINOYuNetDetector:
+    """Runs YuNet face detection on Intel NPU via OpenVINO (falls back to CPU)."""
+
+    def __init__(self, model_path: str = MODEL_PATH, prefer_device: str = "NPU"):
+        os.makedirs(OV_CACHE_DIR, exist_ok=True)
+        core = ov.Core()
+        core.set_property({"CACHE_DIR": OV_CACHE_DIR})
+
+        model = core.read_model(model_path)
+        model.reshape({model.input(0).any_name: [1, 3, MODEL_H, MODEL_W]})
+
+        devices = [prefer_device] + [d for d in ("NPU", "GPU", "CPU") if d != prefer_device]
+        available = set(core.available_devices)
+        self.device = None
+        self.compiled = None
+
+        for dev in devices:
+            if dev not in available:
+                continue
+            try:
+                t0 = time.perf_counter()
+                self.compiled = core.compile_model(model, dev)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.device = dev
+                full_name = core.get_property(dev, "FULL_DEVICE_NAME")
+                log.info("Loaded YuNet on %s (%s) in %.1f ms", dev, full_name, elapsed_ms)
+                break
+            except Exception as e:
+                log.warning("Failed to compile YuNet on %s: %s", dev, e)
+
+        if self.compiled is None:
+            raise RuntimeError("Could not compile YuNet on any OpenVINO device")
+
+        self.infer_req = self.compiled.create_infer_request()
+        self.out_names = {o.any_name: o for o in self.compiled.outputs}
+        # Pre-allocate zero-padded NCHW input buffer (320x180 valid area inside 320x192)
+        self._input_buf = np.zeros((1, 3, MODEL_H, MODEL_W), dtype=np.float32)
+
+    def detect(self, bgr_frame: np.ndarray) -> list[tuple[float, float, float, float, float]]:
+        """Returns list of (x, y, w, h, score) in DET_W x DET_H coordinates."""
+        # Copy 180x320x3 BGR into top 180 rows of 1x3x192x320 float32 buffer
+        self._input_buf[0, :, :DET_H, :] = np.transpose(bgr_frame, (2, 0, 1))
+        out = self.infer_req.infer({0: self._input_buf})
+
+        boxes: list[list[float]] = []
+        scores: list[float] = []
+        for stride in (8, 16, 32):
+            cols = MODEL_W // stride
+            cls_v = np.clip(out[self.out_names[f"cls_{stride}"]][0, :, 0], 0.0, 1.0)
+            obj_v = np.clip(out[self.out_names[f"obj_{stride}"]][0, :, 0], 0.0, 1.0)
+            sc = np.sqrt(cls_v * obj_v)
+            idxs = np.where(sc >= SCORE_THRESHOLD)[0]
+            if idxs.size == 0:
+                continue
+            bbox = out[self.out_names[f"bbox_{stride}"]][0]
+            for idx in idxs:
+                r, c = divmod(int(idx), cols)
+                cx = (c + float(bbox[idx, 0])) * stride
+                cy = (r + float(bbox[idx, 1])) * stride
+                bw = float(np.exp(bbox[idx, 2])) * stride
+                bh = float(np.exp(bbox[idx, 3])) * stride
+                x1 = max(0.0, cx - bw / 2.0)
+                y1 = max(0.0, cy - bh / 2.0)
+                x2 = min(float(DET_W), cx + bw / 2.0)
+                y2 = min(float(DET_H), cy + bh / 2.0)
+                if x2 > x1 and y2 > y1:
+                    boxes.append([x1, y1, x2 - x1, y2 - y1])
+                    scores.append(float(sc[idx]))
+
+        if not boxes:
+            return []
+
+        keep = cv2.dnn.NMSBoxes(boxes, scores, SCORE_THRESHOLD, NMS_THRESHOLD)
+        if len(keep) == 0:
+            return []
+
+        results = []
+        for i in keep.flatten():
+            idx = int(i)
+            x, y, w, h = boxes[idx]
+            results.append((x, y, w, h, scores[idx]))
+        return results
+
+
+class CameraROIController:
+    def __init__(self, device: str = DEFAULT_VIDEO_DEV):
+        self.device = device
+        self.last_roi: Optional[tuple[int, int, int, int]] = None
+
+    def _open_fd(self) -> int:
+        return os.open(self.device, os.O_RDWR | os.O_NONBLOCK)
+
+    def set_ctrl(self, ctrl_id: int, value: int) -> bool:
+        try:
+            fd = self._open_fd()
+        except OSError as e:
+            log.debug("Cannot open %s: %s", self.device, e)
+            return False
+        try:
+            c = v4l2_control(id=ctrl_id, value=value)
+            fcntl.ioctl(fd, VIDIOC_S_CTRL, c)
+            return True
+        except OSError as e:
+            log.debug("VIDIOC_S_CTRL %#x=%d failed: %s", ctrl_id, value, e)
+            return False
+        finally:
+            os.close(fd)
+
+    def get_roi(self) -> Optional[tuple[tuple[int, int, int, int], int]]:
+        try:
+            fd = self._open_fd()
+        except OSError:
+            return None
+        try:
+            r = v4l2_rect()
+            arr = (v4l2_ext_control * 2)()
+            arr[0].id = V4L2_CID_UVC_REGION_OF_INTEREST_RECT
+            arr[0].size = ctypes.sizeof(r)
+            arr[0].u.ptr = ctypes.addressof(r)
+            arr[1].id = V4L2_CID_UVC_REGION_OF_INTEREST_AUTO
+            arr[1].size = 0
+            ctrls = v4l2_ext_controls(which=V4L2_CTRL_CLASS_USER, count=2, controls=arr)
+            fcntl.ioctl(fd, VIDIOC_G_EXT_CTRLS, ctrls)
+            return (r.left, r.top, r.width, r.height), arr[1].u.value
+        except OSError as e:
+            log.debug("get_roi failed: %s", e)
+            return None
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def clamp_roi(left: int, top: int, width: int, height: int) -> tuple[int, int, int, int]:
+        width = max(MIN_ROI_SIZE, min(SENSOR_W, int(round(width))))
+        height = max(MIN_ROI_SIZE, min(SENSOR_H, int(round(height))))
+        left = max(0, min(SENSOR_W - width, int(round(left))))
+        top = max(0, min(SENSOR_H - height, int(round(top))))
+        return (left, top, width, height)
+
+    def set_roi(self, left: int, top: int, width: int, height: int, force: bool = False) -> bool:
+        roi = self.clamp_roi(left, top, width, height)
+        if not force and self.last_roi is not None:
+            if max(abs(a - b) for a, b in zip(roi, self.last_roi)) < DEADBAND_PX:
+                return True
+
+        try:
+            fd = self._open_fd()
+        except OSError as e:
+            log.warning("Cannot open %s for ROI update: %s", self.device, e)
+            return False
+
+        try:
+            r = v4l2_rect(left=roi[0], top=roi[1], width=roi[2], height=roi[3])
+            arr = (v4l2_ext_control * 2)()
+            arr[0].id = V4L2_CID_UVC_REGION_OF_INTEREST_RECT
+            arr[0].size = ctypes.sizeof(r)
+            arr[0].u.ptr = ctypes.addressof(r)
+            arr[1].id = V4L2_CID_UVC_REGION_OF_INTEREST_AUTO
+            arr[1].size = 0
+            arr[1].u.value = V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE
+            ctrls = v4l2_ext_controls(which=V4L2_CTRL_CLASS_USER, count=2, controls=arr)
+            fcntl.ioctl(fd, VIDIOC_S_EXT_CTRLS, ctrls)
+            self.last_roi = roi
+            return True
+        except OSError as e:
+            log.warning("set_roi %s failed: %s", roi, e)
+            return False
+        finally:
+            os.close(fd)
+
+    def configure_defaults(self) -> None:
+        self.set_ctrl(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_APERTURE_PRIORITY)
+        self.set_ctrl(V4L2_CID_EXPOSURE_AUTO_PRIORITY, 1)
+        self.set_ctrl(V4L2_CID_BACKLIGHT_COMPENSATION, 2)
+        if self.set_roi(*DEFAULT_ROI, force=True):
+            log.info("Configured default center ROI %s + backlight_compensation=2", DEFAULT_ROI)
+
+
+class FaceTrackerWorker:
+    """Runs GStreamer pipewiresrc tap and updates camera ROI via NPU inference."""
+
+    def __init__(self, cam_ctrl: CameraROIController, target_object: str, prefer_device: str = "NPU"):
+        self.cam_ctrl = cam_ctrl
+        self.target_object = target_object
+        self.prefer_device = prefer_device
+        self.stop_event = threading.Event()
+        self.proc: Optional[subprocess.Popen] = None
+        self.pid: Optional[int] = None
+        self.thread = threading.Thread(target=self._run, name="face-tracker", daemon=True)
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        with self._lock:
+            proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        self.thread.join(timeout=3.0)
+        with self._lock:
+            proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except OSError:
+                pass
+
+    def is_alive(self) -> bool:
+        return self.thread.is_alive()
+
+    def _run(self) -> None:
+        try:
+            detector = OpenVINOYuNetDetector(MODEL_PATH, prefer_device=self.prefer_device)
+        except Exception as e:
+            log.error("Failed to initialize OpenVINO YuNet detector: %s", e)
+            return
+
+        r_fd, w_fd = os.pipe()
+        cmd = [
+            "gst-launch-1.0",
+            "-q",
+            "pipewiresrc",
+            f"target-object={self.target_object}",
+            f"client-name={CLIENT_NAME}",
+            "do-timestamp=true",
+            f"stream-properties=props,media.type=Video,media.category=Capture,media.role=Camera,node.name={TAP_NODE_NAME},application.name={CLIENT_NAME}",
+            "!",
+            "capsfilter",
+            "caps=image/jpeg; video/x-raw",
+            "!",
+            "queue",
+            "leaky=downstream",
+            "max-size-buffers=1",
+            "!",
+            "decodebin",
+            "!",
+            "videorate",
+            f"max-rate={DET_FPS}",
+            "drop-only=true",
+            "!",
+            "videoconvertscale",
+            "!",
+            f"video/x-raw,format=BGR,width={DET_W},height={DET_H}",
+            "!",
+            "fdsink",
+            f"fd={w_fd}",
+            "sync=false",
+        ]
+
+        log.info("Starting face-metering tap on PipeWire node %s (device=%s)", self.target_object, detector.device)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                pass_fds=(w_fd,),
+            )
+        except Exception as e:
+            os.close(r_fd)
+            os.close(w_fd)
+            log.error("Failed to launch gst-launch-1.0: %s", e)
+            return
+
+        os.close(w_fd)
+        with self._lock:
+            self.proc = proc
+            self.pid = proc.pid
+
+        self.cam_ctrl.set_ctrl(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_APERTURE_PRIORITY)
+        self.cam_ctrl.set_ctrl(V4L2_CID_EXPOSURE_AUTO_PRIORITY, 1)
+        self.cam_ctrl.set_ctrl(V4L2_CID_BACKLIGHT_COMPENSATION, 2)
+
+        ema_box: Optional[tuple[float, float, float, float]] = None
+        last_face_ts = time.monotonic()
+        fallback_applied = False
+        buf = bytearray()
+
+        try:
+            while not self.stop_event.is_set():
+                ready, _, _ = select.select([r_fd], [], [], 0.25)
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+
+                chunk = os.read(r_fd, FRAME_BYTES - len(buf))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) < FRAME_BYTES:
+                    continue
+
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape((DET_H, DET_W, 3)).copy()
+                buf.clear()
+
+                faces = detector.detect(frame)
+                now = time.monotonic()
+
+                if faces:
+                    # Pick primary face (largest area weighted by confidence)
+                    fx, fy, fw, fh, score = max(faces, key=lambda f: max(1.0, f[2] * f[3]) * f[4])
+
+                    # Map normalized coords into 1920x1080 hardware sensor ROI space
+                    sx = (fx / DET_W) * SENSOR_W
+                    sy = (fy / DET_H) * SENSOR_H
+                    sw = (fw / DET_W) * SENSOR_W
+                    sh = (fh / DET_H) * SENSOR_H
+
+                    first_or_recovered = (ema_box is None) or fallback_applied
+                    if ema_box is None:
+                        ema_box = (sx, sy, sw, sh)
+                    else:
+                        a = EMA_ALPHA
+                        ema_box = (
+                            a * sx + (1.0 - a) * ema_box[0],
+                            a * sy + (1.0 - a) * ema_box[1],
+                            a * sw + (1.0 - a) * ema_box[2],
+                            a * sh + (1.0 - a) * ema_box[3],
+                        )
+
+                    if self.cam_ctrl.set_roi(*ema_box, force=first_or_recovered):
+                        if first_or_recovered:
+                            log.info(
+                                "Face locked (%s) -> hardware ROI %s (score=%.2f)",
+                                detector.device,
+                                self.cam_ctrl.last_roi,
+                                score,
+                            )
+                        else:
+                            log.debug("Face ROI (%s) -> %s", detector.device, self.cam_ctrl.last_roi)
+                    last_face_ts = now
+                    fallback_applied = False
+                elif not fallback_applied and (now - last_face_ts) >= NO_FACE_FALLBACK_SECS:
+                    ema_box = None
+                    if self.cam_ctrl.set_roi(*DEFAULT_ROI, force=True):
+                        log.info("No face for %.1fs; using default center ROI %s", NO_FACE_FALLBACK_SECS, DEFAULT_ROI)
+                    fallback_applied = True
+        finally:
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            err_out = ""
+            if proc.stderr is not None:
+                try:
+                    err_out = proc.stderr.read().decode(errors="replace").strip()
+                    proc.stderr.close()
+                except Exception:
+                    pass
+            if err_out and not self.stop_event.is_set():
+                log.warning("gst-launch stderr: %s", err_out)
+            # Release NPU inference request & compiled model so NPU powers down when idle
+            del detector
+            log.info("Stopped face-metering tap on %s (NPU released)", self.target_object)
+
+
+class PipeWireCameraWatcher:
+    def __init__(self, device: str = DEFAULT_VIDEO_DEV, prefer_device: str = "NPU"):
+        self.device = device
+        self.prefer_device = prefer_device
+        self.cam_ctrl = CameraROIController(device)
+        self.shutdown_event = threading.Event()
+        self.worker: Optional[FaceTrackerWorker] = None
+        self.stop_timer: Optional[threading.Timer] = None
+        self.lock = threading.Lock()
+        self.pw_proc: Optional[subprocess.Popen] = None
+
+    def _is_own_node(self, node_info: dict) -> bool:
+        props = node_info.get("props") or {}
+        if props.get("node.name") == TAP_NODE_NAME:
+            return True
+        if props.get("application.name") == CLIENT_NAME:
+            return True
+        if self.worker is not None and self.worker.pid is not None:
+            if props.get("application.process.id") == self.worker.pid:
+                return True
+        return False
+
+    def _find_camera_node(self, nodes: dict[int, dict]) -> Optional[tuple[int, str]]:
+        for nid, info in nodes.items():
+            props = info.get("props") or {}
+            if props.get("media.class") != "Video/Source":
+                continue
+            if props.get("api.v4l2.path") == self.device:
+                name = props.get("node.name") or str(nid)
+                return nid, name
+        return None
+
+    def _count_external_links(self, cam_id: int, nodes: dict[int, dict], links: dict[int, dict]) -> int:
+        count = 0
+        for linfo in links.values():
+            out_id = linfo.get("output-node-id")
+            in_id = linfo.get("input-node-id")
+            if out_id != cam_id:
+                continue
+            if linfo.get("state") in ("error", "unlinked"):
+                continue
+            in_node = nodes.get(in_id)
+            if in_node is None:
+                continue
+            if self._is_own_node(in_node):
+                continue
+            count += 1
+        return count
+
+    def _cancel_stop_timer(self) -> None:
+        if self.stop_timer is not None:
+            self.stop_timer.cancel()
+            self.stop_timer = None
+
+    def _stop_worker_now(self) -> None:
+        with self.lock:
+            self.stop_timer = None
+            worker = self.worker
+            self.worker = None
+        if worker is not None:
+            worker.stop()
+
+    def _evaluate(self, nodes: dict[int, dict], links: dict[int, dict]) -> None:
+        cam = self._find_camera_node(nodes)
+        if cam is None:
+            self._stop_worker_now()
+            return
+
+        cam_id, cam_name = cam
+        ext_links = self._count_external_links(cam_id, nodes, links)
+
+        with self.lock:
+            worker_running = self.worker is not None and self.worker.is_alive()
+
+            if ext_links > 0:
+                self._cancel_stop_timer()
+                if not worker_running:
+                    self.worker = FaceTrackerWorker(self.cam_ctrl, cam_name, self.prefer_device)
+                    self.worker.start()
+            else:
+                if worker_running and self.stop_timer is None:
+                    self.stop_timer = threading.Timer(STOP_GRACE_SECS, self._stop_worker_now)
+                    self.stop_timer.daemon = True
+                    self.stop_timer.start()
+
+    def _watch_once(self) -> None:
+        nodes: dict[int, dict] = {}
+        links: dict[int, dict] = {}
+        decoder = json.JSONDecoder()
+
+        proc = subprocess.Popen(
+            ["pw-dump", "-m", "-N", "-i", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        self.pw_proc = proc
+
+        chunk_lines: list[str] = []
+        depth = 0
+        in_str = False
+        escape = False
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                if self.shutdown_event.is_set():
+                    break
+                chunk_lines.append(line)
+                for ch in line:
+                    if in_str:
+                        if escape:
+                            escape = False
+                        elif ch == "\\":
+                            escape = True
+                        elif ch == '"':
+                            in_str = False
+                    else:
+                        if ch == '"':
+                            in_str = True
+                        elif ch == "[":
+                            depth += 1
+                        elif ch == "]":
+                            depth -= 1
+
+                if depth > 0 or not chunk_lines:
+                    continue
+
+                raw = "".join(chunk_lines).strip()
+                chunk_lines.clear()
+                depth = 0
+                in_str = False
+                escape = False
+                if not raw:
+                    continue
+                try:
+                    batch, _ = decoder.raw_decode(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(batch, list):
+                    continue
+
+                changed = False
+                for obj in batch:
+                    oid = obj.get("id")
+                    if oid is None:
+                        continue
+                    info = obj.get("info")
+                    otype = obj.get("type")
+                    if info is None:
+                        if oid in nodes:
+                            del nodes[oid]
+                            changed = True
+                        if oid in links:
+                            del links[oid]
+                            changed = True
+                    elif otype == "PipeWire:Interface:Node":
+                        nodes[oid] = info
+                        changed = True
+                    elif otype == "PipeWire:Interface:Link":
+                        links[oid] = info
+                        changed = True
+
+                if changed:
+                    self._evaluate(nodes, links)
+        finally:
+            self._stop_worker_now()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            self.pw_proc = None
+
+    def run(self) -> None:
+        if not os.path.exists(MODEL_PATH):
+            log.error("YuNet model missing at %s", MODEL_PATH)
+            sys.exit(1)
+
+        self.cam_ctrl.configure_defaults()
+        log.info("Watching PipeWire for active sessions on %s (backend=%s)", self.device, self.prefer_device)
+
+        while not self.shutdown_event.is_set():
+            try:
+                self._watch_once()
+            except Exception as e:
+                log.error("PipeWire watcher error: %s", e)
+            if not self.shutdown_event.is_set():
+                time.sleep(2.0)
+
+    def shutdown(self) -> None:
+        self.shutdown_event.set()
+        self._cancel_stop_timer()
+        self._stop_worker_now()
+        if self.pw_proc is not None and self.pw_proc.poll() is None:
+            try:
+                self.pw_proc.terminate()
+            except OSError:
+                pass
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Live face-tracked UVC ROI auto-exposure daemon (Intel NPU)")
+    parser.add_argument("--device", default=DEFAULT_VIDEO_DEV, help="V4L2 video device (default: /dev/video0)")
+    parser.add_argument("--ov-device", default="NPU", help="Preferred OpenVINO device (default: NPU)")
+    parser.add_argument("--status", action="store_true", help="Show current camera ROI and OpenVINO devices")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args()
+
+    if args.debug:
+        log.setLevel(logging.DEBUG)
+
+    if args.status:
+        ctrl = CameraROIController(args.device)
+        res = ctrl.get_roi()
+        core = ov.Core()
+        devs = ", ".join(core.available_devices)
+        if res is None:
+            print(f"Could not read ROI from {args.device} (OpenVINO devices: {devs})")
+            sys.exit(1)
+        rect, auto_mask = res
+        print(f"device={args.device} roi_rect={rect} roi_auto={hex(auto_mask)} openvino_devices=[{devs}]")
+        return
+
+    watcher = PipeWireCameraWatcher(args.device, prefer_device=args.ov_device)
+
+    def _on_signal(signum, _frame):
+        log.info("Received signal %d, shutting down", signum)
+        watcher.shutdown()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    watcher.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,14 @@
+[Unit]
+Description=Per power-profile RAPL limits and TCC offset (Vivobook S14 tuning)
+After=tlp.service tlp-pd.service dbus.service
+Wants=tlp-pd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/power-profile-hook
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=graphical.target
