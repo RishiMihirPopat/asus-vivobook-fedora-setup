@@ -306,12 +306,16 @@ class CameraROIController:
         finally:
             os.close(fd)
 
-    def configure_defaults(self) -> None:
-        self.set_ctrl(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_APERTURE_PRIORITY)
+    def configure_defaults(self) -> bool:
+        if not os.access(self.device, os.R_OK | os.W_OK):
+            return False
+        ok_ae = self.set_ctrl(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_APERTURE_PRIORITY)
         self.set_ctrl(V4L2_CID_EXPOSURE_AUTO_PRIORITY, 1)
         self.set_ctrl(V4L2_CID_BACKLIGHT_COMPENSATION, 2)
         if self.set_roi(*DEFAULT_ROI, force=True):
             log.info("Configured default center ROI %s + backlight_compensation=2", DEFAULT_ROI)
+            return True
+        return ok_ae and self.last_roi is not None
 
 
 class FaceTrackerWorker:
@@ -518,6 +522,7 @@ class PipeWireCameraWatcher:
         self.stop_timer: Optional[threading.Timer] = None
         self.lock = threading.Lock()
         self.pw_proc: Optional[subprocess.Popen] = None
+        self._applied_cam_id: Optional[int] = None
 
     def _is_own_node(self, node_info: dict) -> bool:
         props = node_info.get("props") or {}
@@ -573,10 +578,14 @@ class PipeWireCameraWatcher:
     def _evaluate(self, nodes: dict[int, dict], links: dict[int, dict]) -> None:
         cam = self._find_camera_node(nodes)
         if cam is None:
+            self._applied_cam_id = None
             self._stop_worker_now()
             return
 
         cam_id, cam_name = cam
+        if self._applied_cam_id != cam_id:
+            if self.cam_ctrl.configure_defaults():
+                self._applied_cam_id = cam_id
         ext_links = self._count_external_links(cam_id, nodes, links)
 
         with self.lock:
@@ -688,7 +697,12 @@ class PipeWireCameraWatcher:
             log.error("YuNet model missing at %s", MODEL_PATH)
             sys.exit(1)
 
-        self.cam_ctrl.configure_defaults()
+        # Best-effort at startup; if logind hasn't granted /dev/video0 ACL yet,
+        # _evaluate() will retry automatically once the camera node is accessible.
+        if os.access(self.device, os.R_OK | os.W_OK):
+            self.cam_ctrl.configure_defaults()
+        else:
+            log.info("Waiting for %s permissions (will apply defaults once accessible)", self.device)
         log.info("Watching PipeWire for active sessions on %s (backend=%s)", self.device, self.prefer_device)
 
         while not self.shutdown_event.is_set():
